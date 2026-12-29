@@ -44,17 +44,76 @@ metadata {
       title: "The ID of the door to control",
       required: true,
       defaultValue: ""
+    input name: "pollInterval",
+      type: "enum",
+      title: "How often to check the door status automatically",
+      options: ["0": "Never", "5": "Every 5 seconds", "10": "Every 10 seconds", "30": "Every 30 seconds", "60": "Every minute"],
+      required: true,
+      defaultValue: "0"
   }
 }
 
 
 def updated() {
+  unschedule()
+  String interval = pollInterval ?: "0"
+  if (interval == "60") {
+    runEvery1Minute("poll")
+  } else if (interval != "0") {
+    schedule("0/${interval} * * * * ?", "poll")
+  }
   refresh()
 }
 
 
+// After a command, check the door every 2 seconds until it reports locked
+// or the checks run out.
+def followUp() {
+  refresh()
+  int left = (state.followUpChecks ?: 0) - 1
+  state.followUpChecks = left
+  if (device.currentValue("lock", true) != "locked") {
+    if (left > 0) {
+      runIn(2, "followUp")
+    } else {
+      log.warn "Door ${state.name} has not reported locked since the last command"
+    }
+  }
+}
+
+
+private void startFollowUp(int firstDelay, int checks) {
+  state.followUpChecks = checks
+  runIn(firstDelay, "followUp")
+}
+
+
 def lock() {
-  log.debug "Unifi API does not support locking"
+  // lock_now ends any active unlock schedule and temporary unlock.
+  // Requires Unifi Access 1.24.6+ and an API token with the edit:space scope.
+  def params = [
+    uri: "${host}/api/v1/developer/doors/${doorId}/lock_rule",
+    ignoreSSLIssues: true,
+    headers: [
+      "Authorization": "Bearer ${token}",
+      "accept": "application/json"
+    ],
+    requestContentType: "application/json",
+    contentType: "application/json",
+    body: [type: "lock_now"]
+  ]
+  try {
+    httpPut(params) { resp ->
+      if (resp.data?.code == "SUCCESS") {
+        // Report "locked" only once the door relay confirms it.
+        startFollowUp(2, 15)
+      } else {
+        log.error "Error locking door: ${resp.data?.msg}"
+      }
+    }
+  } catch (e) {
+    log.error "Error locking door: $e"
+  }
 }
 
 
@@ -73,7 +132,9 @@ def unlock() {
       resp ->
         options = resp.data
       if (options.code == "SUCCESS") {
-        sendEvent(name: lock, value: "unlocked", descriptionText: "Door ${state.name} is unlocked", isStateChange: true)
+        sendEvent(name: "lock", value: "unlocked", descriptionText: "Door ${state.name} is unlocked", isStateChange: true)
+        // Pick up the automatic relock. Wait first so the relay has time to report the unlock.
+        startFollowUp(5, 30)
       } else {
         log.error "Error retrieving door info: ${options.msg}"
       }
@@ -93,6 +154,7 @@ def refresh() {
   def params = [
     uri: "${host}/api/v1/developer/doors/${doorId}",
     ignoreSSLIssues: true,
+    timeout: 5,
     headers: [
       "Authorization": "Bearer ${token}",
       "accept": "application/json",
@@ -111,9 +173,9 @@ def refresh() {
         state.fullName = options.data.full_name
         state.name = options.data.name
         state.type = options.data.type
-        if (getState().lock != toLockStatus(options.data.door_lock_relay_status)) {
+        if (device.currentValue("lock") != toLockStatus(options.data.door_lock_relay_status)) {
           state.lock = toLockStatus(options.data.door_lock_relay_status)
-          sendEvent(name: lock, value: state.lock, descriptionText: "Door ${state.name} is ${state.lock}", isStateChange: true)
+          sendEvent(name: "lock", value: state.lock, descriptionText: "Door ${state.name} is ${state.lock}", isStateChange: true)
         }
       }
     }
